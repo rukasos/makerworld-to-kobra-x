@@ -6,7 +6,7 @@
 # name = "MakerWorld to Anycubic Converter"
 # description = "Convert MakerWorld / Bambu Studio .3mf projects to Anycubic printers (Kobra X, Kobra S1/Max, Kobra 3/V2/Max, Kobra 2, etc.) in OrcaSlicer 2.5+, preserving creator print settings, supports, infill, and multi-color painting."
 # author = "rukasos"
-# version = "1.0.0"
+# version = "1.0.1"
 # ///
 """
 MakerWorld to Anycubic Converter plugin for OrcaSlicer 2.5.0+.
@@ -1356,8 +1356,10 @@ def _center_3dmodel_xml(model_xml: str, src_bounds, dst_bounds) -> str:
     dy = dst_cy - src_cy
     if abs(dx) < 0.5 and abs(dy) < 0.5 and abs(dst_w - src_w) < 0.5:
         return model_xml
-    pitch_src = src_w * 1.28
-    pitch_dst = dst_w * 1.28
+    pitch_x_src = src_w * 1.28
+    pitch_x_dst = dst_w * 1.28
+    pitch_y_src = src_h * 1.28
+    pitch_y_dst = dst_h * 1.28
 
     def _shift_item(m):
         prefix, tf_str, suffix = m.group(1), m.group(2), m.group(3)
@@ -1369,18 +1371,13 @@ def _center_3dmodel_xml(model_xml: str, src_bounds, dst_bounds) -> str:
             ty = float(parts[10])
         except ValueError:
             return m.group(0)
-        if (smin_y - 10.0) <= ty <= (smax_y + 10.0):
-            if (smin_x - 10.0) <= tx <= (smax_x + 10.0):
-                tx += dx
-                ty += dy
-            elif tx > smax_x + 10.0:
-                col = max(1, int(round((tx - src_cx) / pitch_src)))
-                tx += col * (pitch_dst - pitch_src) + dx
-                ty += dy
-            parts[9] = f"{tx:.6f}".rstrip("0").rstrip(".") or "0"
-            parts[10] = f"{ty:.6f}".rstrip("0").rstrip(".") or "0"
-            return prefix + " ".join(parts) + suffix
-        return m.group(0)
+        col = 0 if (smin_x - 10.0) <= tx <= (smax_x + 10.0) else int(round((tx - src_cx) / pitch_x_src))
+        row = 0 if (smin_y - 10.0) <= ty <= (smax_y + 10.0) else int(round((ty - src_cy) / pitch_y_src))
+        tx += col * (pitch_x_dst - pitch_x_src) + dx
+        ty += row * (pitch_y_dst - pitch_y_src) + dy
+        parts[9] = f"{tx:.6f}".rstrip("0").rstrip(".") or "0"
+        parts[10] = f"{ty:.6f}".rstrip("0").rstrip(".") or "0"
+        return prefix + " ".join(parts) + suffix
 
     b_start = model_xml.find("<build")
     b_end = model_xml.find("</build>", b_start) if b_start >= 0 else -1
