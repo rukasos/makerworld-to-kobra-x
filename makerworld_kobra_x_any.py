@@ -6,7 +6,7 @@
 # name = "MakerWorld to Anycubic Converter"
 # description = "Convert MakerWorld / Bambu Studio .3mf projects to Anycubic printers (Kobra X, Kobra S1/Max, Kobra 3/V2/Max, Kobra 2, etc.) in OrcaSlicer 2.5+, preserving creator print settings, supports, infill, and multi-color painting."
 # author = "rukasos"
-# version = "1.1.0"
+# version = "1.1.1"
 # ///
 """
 MakerWorld to Anycubic Converter plugin for OrcaSlicer 2.5.0+.
@@ -30,7 +30,7 @@ import zipfile
 
 import orca
 
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.1.1"
 ORCA_CLIENT_VERSION = "02.08.01.55"
 ORCA_VERSION = "2.5.2"
 ORCA_MACHINE_SYSTEM = "Anycubic Kobra X 0.4 nozzle"

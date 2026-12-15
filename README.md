@@ -1,7 +1,7 @@
 # MakerWorld to Anycubic Converter (OrcaSlicer 2.5+)
 
 [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20this%20project-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/rukasus)
-[![Version](https://img.shields.io/badge/Version-v1.1.0-009688?style=for-the-badge)](./makerworld_kobra_x_any.py)
+[![Version](https://img.shields.io/badge/Version-v1.1.1-009688?style=for-the-badge)](./makerworld_kobra_x_any.py)
 [![OrcaSlicer](https://img.shields.io/badge/OrcaSlicer-2.5.0%2B-2563EB?style=for-the-badge)](https://github.com/SoftFever/OrcaSlicer)
 
 **Language / Idioma:** [English](#english) · [Português (BR)](#português-br)
