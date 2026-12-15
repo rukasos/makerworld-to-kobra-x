@@ -6,7 +6,7 @@
 # name = "MakerWorld to Anycubic Converter"
 # description = "Convert MakerWorld / Bambu Studio .3mf projects to Anycubic printers (Kobra X, Kobra S1/Max, Kobra 3/V2/Max, Kobra 2, etc.) in OrcaSlicer 2.5+, preserving creator print settings, supports, infill, and multi-color painting."
 # author = "rukasos"
-# version = "1.0.1"
+# version = "1.1.0"
 # ///
 """
 MakerWorld to Anycubic Converter plugin for OrcaSlicer 2.5.0+.
@@ -30,7 +30,7 @@ import zipfile
 
 import orca
 
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.1.0"
 ORCA_CLIENT_VERSION = "02.08.01.55"
 ORCA_VERSION = "2.5.2"
 ORCA_MACHINE_SYSTEM = "Anycubic Kobra X 0.4 nozzle"
@@ -1202,19 +1202,193 @@ ANYCUBIC_PRINTERS = {
 }
 
 
+ACTIVE_ORCA_SENTINEL = "__ACTIVE_ORCA__"
+
+
+def _orca_config_roots():
+    roots = []
+    try:
+        # Plugin lives at <OrcaSlicer>/orca_plugins/<plugin_dir>/<script>.py
+        by_file = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        if os.path.isdir(by_file):
+            roots.append(by_file)
+    except Exception:
+        pass
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        roots.append(os.path.join(appdata, "OrcaSlicer"))
+    home = os.path.expanduser("~")
+    roots.append(os.path.join(home, "Library", "Application Support", "OrcaSlicer"))
+    roots.append(os.path.join(home, ".config", "OrcaSlicer"))
+    seen, out = set(), []
+    for r in roots:
+        if r and r not in seen and os.path.isdir(r):
+            seen.add(r)
+            out.append(r)
+    return out
+
+
+def _read_active_orca_profiles() -> dict:
+    """Read currently selected machine, process, and filament profiles live from OrcaSlicer API (with OrcaSlicer.conf fallback)."""
+    res = {
+        "found": False,
+        "machine": "",
+        "inherits": "",
+        "process": "",
+        "filaments": [],
+        "machine_overrides": {},
+    }
+    # 1. Preferred: live OrcaSlicer 2.5+ native host API (works inside sandbox, always up to date)
+    try:
+        host = getattr(orca, "host", None)
+        if host is not None and hasattr(host, "preset_bundle"):
+            bundle = host.preset_bundle()
+            if bundle is not None:
+                active_machine = str(bundle.printers.selected_preset_name() or "").strip()
+                raw_proc = str(bundle.prints.selected_preset_name() or "").strip()
+                proc_name = re.sub(r"(?:\([^)]*\.3mf\)\s*)+$", "", raw_proc, flags=re.IGNORECASE).strip()
+                fils = [str(f).strip() for f in (bundle.current_filament_preset_names() or []) if str(f).strip()]
+                if active_machine:
+                    overrides = {}
+                    for ok in (
+                        "host_type", "print_host", "printhost_apikey",
+                        "printable_area", "printable_height",
+                        "printer_model", "printer_variant", "nozzle_diameter",
+                    ):
+                        try:
+                            val = bundle.full_config_value(ok)
+                            if val not in (None, ""):
+                                overrides[ok] = val
+                        except Exception:
+                            pass
+                    inherits = ""
+                    try:
+                        inh = bundle.full_config_value("inherits")
+                        if inh:
+                            inherits = str(inh).strip()
+                    except Exception:
+                        pass
+                    res["found"] = True
+                    res["machine"] = active_machine
+                    res["inherits"] = inherits
+                    res["process"] = proc_name
+                    res["filaments"] = fils
+                    res["machine_overrides"] = overrides
+                    return res
+    except Exception:
+        pass
+    # 2. Fallback: read OrcaSlicer.conf + user machine JSON from disk
+    try:
+        for root in _orca_config_roots():
+            conf_path = os.path.join(root, "OrcaSlicer.conf")
+            if not os.path.isfile(conf_path):
+                continue
+            with open(conf_path, "r", encoding="utf-8", errors="ignore") as fh:
+                raw = fh.read().lstrip()
+            if not raw:
+                continue
+            cfg, _ = json.JSONDecoder().raw_decode(raw)
+            if not isinstance(cfg, dict):
+                continue
+            presets = cfg.get("presets") if isinstance(cfg.get("presets"), dict) else {}
+            active_machine = str(presets.get("machine") or "").strip()
+            orca_presets = cfg.get("orca_presets") if isinstance(cfg.get("orca_presets"), list) else []
+
+            # Match active machine in orca_presets (exact, then prefix, then last entry)
+            matched = None
+            if active_machine:
+                for entry in orca_presets:
+                    if isinstance(entry, dict) and str(entry.get("machine") or "").strip() == active_machine:
+                        matched = entry
+                        break
+                if matched is None:
+                    for entry in orca_presets:
+                        if isinstance(entry, dict):
+                            em = str(entry.get("machine") or "").strip()
+                            if em and (active_machine.startswith(em) or em.startswith(active_machine)):
+                                matched = entry
+                                break
+            if matched is None and orca_presets:
+                for entry in reversed(orca_presets):
+                    if isinstance(entry, dict) and entry.get("machine"):
+                        matched = entry
+                        if not active_machine:
+                            active_machine = str(entry.get("machine") or "").strip()
+                        break
+
+            if not active_machine:
+                continue
+
+            proc_name = ""
+            fils = []
+            if isinstance(matched, dict):
+                raw_proc = str(matched.get("process") or "").strip()
+                # Strip one or more project-embedded suffixes like "(Cubo.3mf)(Cubo.3mf)"
+                proc_name = re.sub(r"(?:\([^)]*\.3mf\)\s*)+$", "", raw_proc, flags=re.IGNORECASE).strip()
+                f0 = str(matched.get("filament") or "").strip()
+                if f0:
+                    fils.append(f0)
+                idx = 1
+                while True:
+                    fk = f"filament_{idx:02d}"
+                    if fk not in matched:
+                        break
+                    fv = str(matched.get(fk) or "").strip()
+                    if fv:
+                        fils.append(fv)
+                    idx += 1
+
+            # Read user machine JSON if this is a custom/user preset
+            inherits = ""
+            overrides = {}
+            machine_files = glob.glob(os.path.join(root, "user", "*", "machine", "*.json"))
+            machine_files.sort(key=lambda x: (1 if os.sep + "default" + os.sep in x else 0, -os.path.getmtime(x)))
+            for mf in machine_files:
+                try:
+                    with open(mf, "r", encoding="utf-8", errors="ignore") as mfh:
+                        mcfg = json.load(mfh)
+                    mname = str(mcfg.get("printer_settings_id") or mcfg.get("name") or "").strip()
+                    if mname == active_machine:
+                        inherits = str(mcfg.get("inherits") or "").strip()
+                        for ok in (
+                            "host_type", "print_host", "printhost_apikey",
+                            "printable_area", "printable_height",
+                            "printer_model", "printer_variant", "nozzle_diameter",
+                        ):
+                            if ok in mcfg and mcfg[ok] not in (None, ""):
+                                overrides[ok] = mcfg[ok]
+                        break
+                except Exception:
+                    continue
+
+            res["found"] = True
+            res["machine"] = active_machine
+            res["inherits"] = inherits
+            res["process"] = proc_name
+            res["filaments"] = fils
+            res["machine_overrides"] = overrides
+            return res
+    except Exception:
+        pass
+    return res
+
+
 def _printer_options_html() -> str:
     groups = [
         ("ace", "ACE Pro Multi-Color (Klipper)", "grpAce"),
         ("kobra2", "Kobra 2 Series", "grpK2"),
         ("classic", "Classic Anycubic", "grpClassic"),
     ]
-    out = []
+    out = [
+        '<optgroup id="grpOrca" label="OrcaSlicer Active Profile">'
+        f'<option id="optActiveOrca" value="{ACTIVE_ORCA_SENTINEL}" selected>★ Use Active OrcaSlicer Profiles (Auto)</option>'
+        '</optgroup>'
+    ]
     for gkey, glabel, gid in groups:
         opts = []
         for pid, info in ANYCUBIC_PRINTERS.items():
             if info["group"] == gkey:
-                sel = " selected" if pid == ORCA_MACHINE_SYSTEM else ""
-                opts.append(f'<option value="{_html.escape(pid)}"{sel}>{_html.escape(info["label"])}</option>')
+                opts.append(f'<option value="{_html.escape(pid)}">{_html.escape(info["label"])}</option>')
         if opts:
             out.append(f'<optgroup id="{gid}" label="{_html.escape(glabel)}">' + "".join(opts) + "</optgroup>")
     return "".join(out)
@@ -1396,9 +1570,33 @@ def convert_3mf_bytes(raw_bytes: bytes, filename: str = "project.3mf", use_cloud
     if not raw_bytes:
         raise ValueError("Empty .3mf file.")
 
-    printer_id, printer_entry = _resolve_printer_entry(target_printer)
-    machine_spec = printer_entry["machine"]
-    printer_slug = printer_entry["slug"]
+    active_orca = None
+    if str(target_printer or "").strip() == ACTIVE_ORCA_SENTINEL:
+        active_orca = _read_active_orca_profiles()
+        if not active_orca.get("found") or not active_orca.get("machine"):
+            raise ValueError("Could not detect active OrcaSlicer profiles in OrcaSlicer.conf. Please select a target printer manually.")
+        # Resolve base Anycubic specs from inherits or machine name (fallback to Kobra X specs if custom)
+        base_candidate = active_orca.get("inherits") or active_orca.get("machine")
+        matched_key = None
+        for cand in (base_candidate, active_orca.get("machine")):
+            if cand in ANYCUBIC_PRINTERS:
+                matched_key = cand
+                break
+        if not matched_key:
+            low_cand = (base_candidate + " " + active_orca.get("machine")).lower()
+            for pid in ANYCUBIC_PRINTERS:
+                if pid.lower() in low_cand or pid.replace(" 0.4 nozzle", "").lower() in low_cand:
+                    matched_key = pid
+                    break
+        printer_id, printer_entry = _resolve_printer_entry(matched_key or ORCA_MACHINE_SYSTEM)
+        machine_spec = copy.deepcopy(printer_entry["machine"])
+        for ok, ov in (active_orca.get("machine_overrides") or {}).items():
+            machine_spec[ok] = copy.deepcopy(ov)
+        printer_slug = re.sub(r"[^a-z0-9]+", "_", active_orca["machine"].lower()).strip("_")[:40] or printer_entry["slug"]
+    else:
+        printer_id, printer_entry = _resolve_printer_entry(target_printer)
+        machine_spec = printer_entry["machine"]
+        printer_slug = printer_entry["slug"]
 
     files = {}
     with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
@@ -1453,7 +1651,10 @@ def convert_3mf_bytes(raw_bytes: bytes, filename: str = "project.3mf", use_cloud
         layer_h = float(layer_h_raw)
     except (ValueError, TypeError):
         layer_h = 0.20
-    base_proc_name = _pick_process_base(printer_entry, layer_h)
+    if active_orca and active_orca.get("process"):
+        base_proc_name = active_orca["process"]
+    else:
+        base_proc_name = _pick_process_base(printer_entry, layer_h)
 
     # 5. Apply target Anycubic machine specs (keep creator print settings intact)
     proj["version"] = ORCA_CLIENT_VERSION
@@ -1461,19 +1662,23 @@ def convert_3mf_bytes(raw_bytes: bytes, filename: str = "project.3mf", use_cloud
         proj[k] = copy.deepcopy(v)
 
     proj["printer_model"] = machine_spec.get("printer_model", printer_id.replace(" 0.4 nozzle", ""))
-    proj["printer_settings_id"] = printer_id
+    proj["printer_settings_id"] = active_orca["machine"] if active_orca else printer_id
     proj["printer_technology"] = "FFF"
-    proj["printer_variant"] = "0.4"
+    proj["printer_variant"] = str(machine_spec.get("printer_variant") or "0.4")
     proj["curr_bed_type"] = proj.get("curr_bed_type", "Textured PEI Plate")
     if use_cloud_preset:
         cloud_name, cloud_host, cloud_apikey = _read_local_cloud_bridge(printer_id)
-        proj["printer_settings_id"] = cloud_name
+        if not active_orca:
+            proj["printer_settings_id"] = cloud_name
         proj["host_type"] = "octoprint"
         proj["print_host"] = cloud_host
         if cloud_apikey:
             proj["printhost_apikey"] = cloud_apikey
         else:
             proj.pop("printhost_apikey", None)
+    elif active_orca and active_orca.get("machine_overrides", {}).get("print_host"):
+        # Preserve the active OrcaSlicer machine's own host/API key settings
+        pass
     else:
         proj.pop("host_type", None)
         proj.pop("printhost_apikey", None)
@@ -1518,7 +1723,14 @@ def convert_3mf_bytes(raw_bytes: bytes, filename: str = "project.3mf", use_cloud
     orig_types = proj.get("filament_type") if isinstance(proj.get("filament_type"), list) else []
     colours = (orig_colours + ["#A7A9AA"] * num_filaments)[:num_filaments]
     types = (orig_types + ["PLA"] * num_filaments)[:num_filaments]
-    stock_fil_ids = [_stock_filament_for_type(printer_entry, t) for t in types]
+    if active_orca and active_orca.get("filaments"):
+        act_fils = active_orca["filaments"]
+        stock_fil_ids = [
+            act_fils[i] if i < len(act_fils) else act_fils[-1]
+            for i in range(num_filaments)
+        ]
+    else:
+        stock_fil_ids = [_stock_filament_for_type(printer_entry, t) for t in types]
 
     for k, v in list(proj.items()):
         if k.startswith("filament_") and isinstance(v, list) and len(v) != num_filaments and k not in ("filament_colour", "filament_type", "filament_settings_id"):
@@ -1748,6 +1960,10 @@ PAGE_HTML = """<!DOCTYPE html>
         <select id="selPrinter">
           __PRINTER_OPTIONS__
         </select>
+        <div id="activeProfileInfo" style="display:none; margin-top:6px; padding:7px 10px; border-radius:8px; background:rgba(20,184,166,0.10); border:1px solid rgba(20,184,166,0.35); font-size:11.5px; color:var(--fg); align-items:center; justify-content:space-between; gap:8px;">
+          <span id="activeProfileText" style="line-height:1.4;">Detecting active OrcaSlicer profiles...</span>
+          <button id="btnRefreshActive" type="button" style="padding:3px 8px; font-size:11px; flex-shrink:0;">↻</button>
+        </div>
       </div>
       <div class="field">
         <label id="lblTarget" for="selTarget">Profile Mode</label>
@@ -1815,6 +2031,7 @@ PAGE_HTML = """<!DOCTYPE html>
       btnLang: "English",
       tSub: "Convert Bambu Lab / MakerWorld .3mf files to any Anycubic printer while preserving creator print settings.",
       lblPrinter: "Target Anycubic Printer (0.4 nozzle)",
+      optActiveOrca: "★ Use Active OrcaSlicer Profiles (Auto)",
       lblTarget: "Profile Mode",
       optStock: "Stock Factory Preset (USB / LAN)",
       optCloud: "Anycubic Cloud Workbench (Auto API Key)",
@@ -1838,6 +2055,7 @@ PAGE_HTML = """<!DOCTYPE html>
       btnLang: "PT-BR",
       tSub: "Converta arquivos .3mf do MakerWorld / Bambu Lab para qualquer impressora Anycubic mantendo as configurações do criador.",
       lblPrinter: "Impressora Anycubic Destino (bico 0.4)",
+      optActiveOrca: "★ Usar Perfis Ativos no OrcaSlicer (Automático)",
       lblTarget: "Modo do Perfil",
       optStock: "Padrão de Fábrica (USB / LAN)",
       optCloud: "Anycubic Cloud Workbench (API Key automática)",
@@ -1873,8 +2091,52 @@ PAGE_HTML = """<!DOCTYPE html>
     } catch (e) {}
   }
 
+  var cachedActiveProfiles = null;
+
+  function renderActiveProfileBanner() {
+    var selP = document.getElementById("selPrinter");
+    var box = document.getElementById("activeProfileInfo");
+    var txt = document.getElementById("activeProfileText");
+    if (!selP || !box || !txt) return;
+    if (selP.value !== "__ACTIVE_ORCA__") {
+      box.style.display = "none";
+      return;
+    }
+    box.style.display = "flex";
+    if (!cachedActiveProfiles) {
+      txt.textContent = (lang === "pt") ? "Lendo perfis ativos do OrcaSlicer..." : "Reading active OrcaSlicer profiles...";
+      return;
+    }
+    if (!cachedActiveProfiles.found) {
+      txt.textContent = (lang === "pt")
+        ? "Nenhum perfil ativo encontrado em OrcaSlicer.conf. Selecione uma impressora manualmente."
+        : "No active profile found in OrcaSlicer.conf. Please select a printer manually.";
+      return;
+    }
+    var parts = [];
+    parts.push((lang === "pt" ? "Impressora: " : "Printer: ") + cachedActiveProfiles.machine);
+    if (cachedActiveProfiles.process) {
+      parts.push((lang === "pt" ? "Processo: " : "Process: ") + cachedActiveProfiles.process);
+    }
+    if (cachedActiveProfiles.filaments && cachedActiveProfiles.filaments.length) {
+      parts.push((lang === "pt" ? "Filamentos: " : "Filaments: ") + cachedActiveProfiles.filaments.length);
+    }
+    txt.textContent = parts.join("  ·  ");
+  }
+
+  function requestActiveProfiles() {
+    try { B.postMessage({ type: "get_active_profiles" }); } catch (e) {}
+  }
+
   document.getElementById("selPrinter").onchange = function () {
     try { localStorage.setItem("mw_ac_printer", this.value); } catch (e) {}
+    renderActiveProfileBanner();
+    if (this.value === "__ACTIVE_ORCA__") requestActiveProfiles();
+  };
+  document.getElementById("btnRefreshActive").onclick = function () {
+    cachedActiveProfiles = null;
+    renderActiveProfileBanner();
+    requestActiveProfiles();
   };
   document.getElementById("selTarget").onchange = function () {
     try { localStorage.setItem("mw_ac_mode", this.value); } catch (e) {}
@@ -2205,6 +2467,11 @@ PAGE_HTML = """<!DOCTYPE html>
     if (typeof msg === "string") {
       try { msg = JSON.parse(msg); } catch (e) { return; }
     }
+    if (msg && msg.type === "active_profiles") {
+      cachedActiveProfiles = msg.data || { found: false };
+      renderActiveProfileBanner();
+      return;
+    }
     if (!msg || (msg.type !== "convert_result" && msg.type !== "convert_metadata_result")) return;
 
     if (!msg.ok) {
@@ -2278,6 +2545,8 @@ PAGE_HTML = """<!DOCTYPE html>
 
   restoreSelections();
   applyLang();
+  renderActiveProfileBanner();
+  requestActiveProfiles();
 })();
 </script>
 </body>
@@ -2301,6 +2570,12 @@ class MakerWorldKobraXPage(orca.pages.PagesPluginCapabilityBase):
         if not isinstance(data, dict):
             return
         msg_type = data.get("type")
+        if msg_type == "get_active_profiles":
+            self.post_message({
+                "type": "active_profiles",
+                "data": _read_active_orca_profiles(),
+            })
+            return
         if msg_type == "convert_metadata":
             try:
                 proj_text = data.get("project_settings_text") or ""
