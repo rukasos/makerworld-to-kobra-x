@@ -6,7 +6,7 @@
 # name = "MakerWorld to Anycubic Converter"
 # description = "Convert MakerWorld / Bambu Studio .3mf projects to Anycubic printers (Kobra X, Kobra S1/Max, Kobra 3/V2/Max, Kobra 2, etc.) in OrcaSlicer 2.5+, preserving creator print settings, supports, infill, and multi-color painting."
 # author = "rukasos"
-# version = "1.1.1"
+# version = "1.1.2"
 # ///
 """
 MakerWorld to Anycubic Converter plugin for OrcaSlicer 2.5.0+.
@@ -30,7 +30,7 @@ import zipfile
 
 import orca
 
-PLUGIN_VERSION = "1.1.1"
+PLUGIN_VERSION = "1.1.2"
 ORCA_CLIENT_VERSION = "02.08.01.55"
 ORCA_VERSION = "2.5.2"
 ORCA_MACHINE_SYSTEM = "Anycubic Kobra X 0.4 nozzle"
@@ -1515,6 +1515,9 @@ def _parse_printable_area_bounds(area):
     return (0.0, 256.0, 0.0, 256.0)
 
 
+PLATE_GAP_FACTOR = 1.2
+
+
 def _center_3dmodel_xml(model_xml: str, src_bounds, dst_bounds) -> str:
     smin_x, smax_x, smin_y, smax_y = src_bounds
     dmin_x, dmax_x, dmin_y, dmax_y = dst_bounds
@@ -1528,12 +1531,12 @@ def _center_3dmodel_xml(model_xml: str, src_bounds, dst_bounds) -> str:
     dst_cy = (dmin_y + dmax_y) / 2.0
     dx = dst_cx - src_cx
     dy = dst_cy - src_cy
-    if abs(dx) < 0.5 and abs(dy) < 0.5 and abs(dst_w - src_w) < 0.5:
+    if abs(dx) < 0.5 and abs(dy) < 0.5 and abs(dst_w - src_w) < 0.5 and abs(dst_h - src_h) < 0.5:
         return model_xml
-    pitch_x_src = src_w * 1.28
-    pitch_x_dst = dst_w * 1.28
-    pitch_y_src = src_h * 1.28
-    pitch_y_dst = dst_h * 1.28
+    pitch_x_src = src_w * PLATE_GAP_FACTOR
+    pitch_x_dst = dst_w * PLATE_GAP_FACTOR
+    pitch_y_src = src_h * PLATE_GAP_FACTOR
+    pitch_y_dst = dst_h * PLATE_GAP_FACTOR
 
     def _shift_item(m):
         prefix, tf_str, suffix = m.group(1), m.group(2), m.group(3)
@@ -2188,10 +2191,13 @@ PAGE_HTML = """<!DOCTYPE html>
     return t;
   })();
 
-  function crc32(u8) {
-    var c = 0xFFFFFFFF;
+  function crc32Update(c, u8) {
     for (var i = 0; i < u8.length; i++) c = CRC_TABLE[(c ^ u8[i]) & 0xFF] ^ (c >>> 8);
-    return (c ^ 0xFFFFFFFF) >>> 0;
+    return c;
+  }
+
+  function crc32(u8) {
+    return (crc32Update(0xFFFFFFFF, u8) ^ 0xFFFFFFFF) >>> 0;
   }
 
   function parseZipEntries(u8) {
@@ -2264,6 +2270,299 @@ PAGE_HTML = """<!DOCTYPE html>
     return { method: 0, crc: crc, uncompSize: raw.length, compData: raw };
   }
 
+  function concatU8(chunks, totalLen) {
+    if (chunks.length === 1) return chunks[0];
+    var out = new Uint8Array(totalLen);
+    var off = 0;
+    for (var i = 0; i < chunks.length; i++) {
+      out.set(chunks[i], off);
+      off += chunks[i].length;
+    }
+    return out;
+  }
+
+  function indexOfBytes(hay, needle, fromIdx) {
+    var start = fromIdx || 0;
+    var nLen = needle.length;
+    var limit = hay.length - nLen;
+    var first = needle[0];
+    for (var i = start; i <= limit; i++) {
+      if (hay[i] !== first) continue;
+      var ok = true;
+      for (var j = 1; j < nLen; j++) {
+        if (hay[i + j] !== needle[j]) { ok = false; break; }
+      }
+      if (ok) return i;
+    }
+    return -1;
+  }
+
+  function isBuildTagBoundary(b) {
+    return b === 0x3E || b === 0x20 || b === 0x09 || b === 0x0D || b === 0x0A;
+  }
+
+  function patchModelHeaderText(headText, pt) {
+    var ver = String((pt && pt.orca_client_version) || "02.08.01.55");
+    var orcaVer = String((pt && pt.orca_version) || "2.5.2");
+    var out = headText.replace(/BambuStudio-[\\d\\.]+/g, "BambuStudio-" + ver);
+    if (out.indexOf('name="OrcaSlicer"') < 0) {
+      var target = '<metadata name="Application">BambuStudio-' + ver + "</metadata>";
+      if (out.indexOf(target) >= 0) {
+        out = out.replace(target, target + '\\n <metadata name="OrcaSlicer">' + orcaVer + "</metadata>");
+      }
+    }
+    return out;
+  }
+
+  function centerBuildSegmentText(buildText, pt) {
+    if (!pt || !pt.src_bounds || !pt.dst_bounds) return buildText;
+    var sminX = pt.src_bounds[0], smaxX = pt.src_bounds[1], sminY = pt.src_bounds[2], smaxY = pt.src_bounds[3];
+    var dminX = pt.dst_bounds[0], dmaxX = pt.dst_bounds[1], dminY = pt.dst_bounds[2], dmaxY = pt.dst_bounds[3];
+    var srcW = smaxX - sminX, srcH = smaxY - sminY;
+    var dstW = dmaxX - dminX, dstH = dmaxY - dminY;
+    var srcCx = (sminX + smaxX) / 2.0, srcCy = (sminY + smaxY) / 2.0;
+    var dstCx = (dminX + dmaxX) / 2.0, dstCy = (dminY + dmaxY) / 2.0;
+    var dx = dstCx - srcCx, dy = dstCy - srcCy;
+    if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 && Math.abs(dstW - srcW) < 0.5 && Math.abs(dstH - srcH) < 0.5) {
+      return buildText;
+    }
+    var gap = (typeof pt.gap_factor === "number" && pt.gap_factor > 1.0) ? pt.gap_factor : 1.2;
+    var pitchXSrc = srcW * gap, pitchXDst = dstW * gap;
+    var pitchYSrc = srcH * gap, pitchYDst = dstH * gap;
+    function fmtNum(v) {
+      var s = v.toFixed(6).replace(/0+$/, "").replace(/\\.$/, "");
+      return (s === "-0" || !s) ? "0" : s;
+    }
+    return buildText.replace(/(<item\\b[^>]*\\btransform=")([^"]+)(")/g, function (full, prefix, tfStr, suffix) {
+      var parts = tfStr.trim().split(/\\s+/);
+      if (parts.length !== 12) return full;
+      var tx = parseFloat(parts[9]);
+      var ty = parseFloat(parts[10]);
+      if (!isFinite(tx) || !isFinite(ty)) return full;
+      var col = (tx >= sminX - 10.0 && tx <= smaxX + 10.0) ? 0 : Math.round((tx - srcCx) / pitchXSrc);
+      var row = (ty >= sminY - 10.0 && ty <= smaxY + 10.0) ? 0 : Math.round((ty - srcCy) / pitchYSrc);
+      tx += col * (pitchXDst - pitchXSrc) + dx;
+      ty += row * (pitchYDst - pitchYSrc) + dy;
+      parts[9] = fmtNum(tx);
+      parts[10] = fmtNum(ty);
+      return prefix + parts.join(" ") + suffix;
+    });
+  }
+
+  async function patchLargeModelEntry(entry, pt) {
+    var enc = new TextEncoder();
+    var dec = new TextDecoder("utf-8");
+    var TOK_RESOURCES = enc.encode("<resources");
+    var TOK_BUILD = enc.encode("<build");
+    var TOK_BUILD_END = enc.encode("</build>");
+
+    var inStream;
+    if (entry.method === 0) {
+      inStream = new Blob([entry.compData]).stream();
+    } else if (entry.method === 8) {
+      inStream = new Blob([entry.compData]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+    } else {
+      throw new Error("Unsupported ZIP method " + entry.method + " for " + entry.name);
+    }
+
+    var cs = new CompressionStream("deflate-raw");
+    var writer = cs.writable.getWriter();
+    var compReader = cs.readable.getReader();
+    var outChunks = [];
+    var outTotal = 0;
+    var drainPromise = (async function () {
+      while (true) {
+        var r = await compReader.read();
+        if (r.done) break;
+        outChunks.push(r.value);
+        outTotal += r.value.length;
+      }
+    })();
+
+    var crcState = 0xFFFFFFFF;
+    var uncompSize = 0;
+    async function emit(u8) {
+      if (!u8 || u8.length === 0) return;
+      crcState = crc32Update(crcState, u8);
+      uncompSize += u8.length;
+      await writer.write(u8);
+    }
+
+    var phase = "head";
+    var headChunks = [];
+    var headLen = 0;
+    var bodyCarry = new Uint8Array(0);
+    var buildChunks = [];
+    var buildLen = 0;
+    var HEAD_CAP = 262144;
+    var TAIL_CARRY = 8;
+
+    async function processBodyBytes(buf, isFinal) {
+      var data = buf;
+      while (data.length > 0 || isFinal) {
+        if (phase === "tail") {
+          if (data.length > 0) await emit(data);
+          break;
+        }
+        if (phase === "body") {
+          var combined = bodyCarry.length ? concatU8([bodyCarry, data], bodyCarry.length + data.length) : data;
+          data = new Uint8Array(0);
+          var searchFrom = 0;
+          var foundIdx = -1;
+          while (true) {
+            var idx = indexOfBytes(combined, TOK_BUILD, searchFrom);
+            if (idx < 0) break;
+            if (idx + TOK_BUILD.length >= combined.length) {
+              if (!isFinal) {
+                foundIdx = -2;
+                break;
+              }
+              break;
+            }
+            if (isBuildTagBoundary(combined[idx + TOK_BUILD.length])) {
+              foundIdx = idx;
+              break;
+            }
+            searchFrom = idx + 1;
+          }
+          if (foundIdx >= 0) {
+            await emit(combined.subarray(0, foundIdx));
+            bodyCarry = new Uint8Array(0);
+            phase = "in_build";
+            data = combined.subarray(foundIdx);
+            continue;
+          }
+          if (isFinal) {
+            await emit(combined);
+            bodyCarry = new Uint8Array(0);
+            phase = "tail";
+            break;
+          }
+          var keep = (foundIdx === -2) ? Math.min(combined.length, TAIL_CARRY + 1) : Math.min(combined.length, TAIL_CARRY);
+          if (combined.length > keep) {
+            await emit(combined.subarray(0, combined.length - keep));
+            bodyCarry = combined.slice(combined.length - keep);
+          } else {
+            bodyCarry = combined.slice();
+          }
+          break;
+        }
+        if (phase === "in_build") {
+          var endIdx = indexOfBytes(data, TOK_BUILD_END, 0);
+          var lookBuf = data;
+          if (endIdx < 0 && buildChunks.length > 0) {
+            var prev = buildChunks[buildChunks.length - 1];
+            var ovLen = Math.min(prev.length, TOK_BUILD_END.length - 1);
+            var overlap = concatU8([prev.subarray(prev.length - ovLen), data.subarray(0, Math.min(data.length, TOK_BUILD_END.length))], ovLen + Math.min(data.length, TOK_BUILD_END.length));
+            var ovIdx = indexOfBytes(overlap, TOK_BUILD_END, 0);
+            if (ovIdx >= 0 && ovIdx < ovLen) {
+              var extraFromData = (ovIdx + TOK_BUILD_END.length) - ovLen;
+              var fullBuild = concatU8(buildChunks.concat([data.subarray(0, extraFromData)]), buildLen + extraFromData);
+              buildChunks = [];
+              buildLen = 0;
+              var patchedCross = enc.encode(centerBuildSegmentText(dec.decode(fullBuild), pt));
+              await emit(patchedCross);
+              phase = "tail";
+              data = data.subarray(extraFromData);
+              continue;
+            }
+          }
+          if (endIdx >= 0) {
+            var cut = endIdx + TOK_BUILD_END.length;
+            buildChunks.push(lookBuf.subarray(0, cut));
+            buildLen += cut;
+            var allBuild = concatU8(buildChunks, buildLen);
+            buildChunks = [];
+            buildLen = 0;
+            var patched = enc.encode(centerBuildSegmentText(dec.decode(allBuild), pt));
+            await emit(patched);
+            phase = "tail";
+            data = lookBuf.subarray(cut);
+            continue;
+          }
+          if (data.length > 0) {
+            buildChunks.push(data.slice());
+            buildLen += data.length;
+          }
+          if (isFinal) {
+            var rawRest = concatU8(buildChunks, buildLen);
+            buildChunks = [];
+            buildLen = 0;
+            await emit(rawRest);
+            phase = "tail";
+          }
+          break;
+        }
+      }
+    }
+
+    var inReader = inStream.getReader();
+    try {
+      while (true) {
+        var step = await inReader.read();
+        if (step.done) break;
+        var chunk = step.value;
+        if (!chunk || chunk.length === 0) continue;
+        if (phase === "head") {
+          headChunks.push(chunk);
+          headLen += chunk.length;
+          var hBuf = concatU8(headChunks, headLen);
+          var rIdx = indexOfBytes(hBuf, TOK_RESOURCES, 0);
+          var bIdx = indexOfBytes(hBuf, TOK_BUILD, 0);
+          var splitIdx = -1;
+          if (rIdx >= 0 && bIdx >= 0) splitIdx = Math.min(rIdx, bIdx);
+          else if (rIdx >= 0) splitIdx = rIdx;
+          else if (bIdx >= 0) splitIdx = bIdx;
+          if (splitIdx >= 0 || headLen >= HEAD_CAP) {
+            var cutAt = splitIdx >= 0 ? splitIdx : hBuf.length;
+            var headPatched = enc.encode(patchModelHeaderText(dec.decode(hBuf.subarray(0, cutAt)), pt));
+            await emit(headPatched);
+            headChunks = [];
+            headLen = 0;
+            phase = "body";
+            if (cutAt < hBuf.length) await processBodyBytes(hBuf.subarray(cutAt), false);
+          }
+        } else {
+          await processBodyBytes(chunk, false);
+        }
+      }
+      if (phase === "head") {
+        var hFinal = concatU8(headChunks, headLen);
+        headChunks = [];
+        headLen = 0;
+        var rIdxF = indexOfBytes(hFinal, TOK_RESOURCES, 0);
+        var bIdxF = indexOfBytes(hFinal, TOK_BUILD, 0);
+        var splitF = -1;
+        if (rIdxF >= 0 && bIdxF >= 0) splitF = Math.min(rIdxF, bIdxF);
+        else if (rIdxF >= 0) splitF = rIdxF;
+        else if (bIdxF >= 0) splitF = bIdxF;
+        if (splitF >= 0) {
+          await emit(enc.encode(patchModelHeaderText(dec.decode(hFinal.subarray(0, splitF)), pt)));
+          phase = "body";
+          await processBodyBytes(hFinal.subarray(splitF), true);
+        } else {
+          await emit(enc.encode(patchModelHeaderText(dec.decode(hFinal), pt)));
+        }
+      } else {
+        await processBodyBytes(new Uint8Array(0), true);
+      }
+      await writer.close();
+      await drainPromise;
+    } catch (err) {
+      try { await writer.abort(err); } catch (e) {}
+      try { await drainPromise; } catch (e) {}
+      throw err;
+    }
+
+    return {
+      __precompressed: true,
+      method: 8,
+      crc: (crcState ^ 0xFFFFFFFF) >>> 0,
+      uncompSize: uncompSize,
+      compData: concatU8(outChunks, outTotal)
+    };
+  }
+
   async function buildRepackedZip(entries, replacements) {
     var parts = [];
     var cdRecords = [];
@@ -2319,7 +2618,8 @@ PAGE_HTML = """<!DOCTYPE html>
       }
       if (Object.prototype.hasOwnProperty.call(replacements, e.name)) {
         seen[e.name] = true;
-        var rep = await compressUtf8(replacements[e.name]);
+        var rv = replacements[e.name];
+        var rep = (rv && rv.__precompressed) ? rv : await compressUtf8(rv);
         await pushEntry(e.nameBytes, 0x0800, rep.method, e.dosTime, e.dosDate, rep.crc, rep.uncompSize, rep.compData);
       } else {
         await pushEntry(e.nameBytes, e.flags, e.method, e.dosTime, e.dosDate, e.crc, e.uncompSize, e.compData);
@@ -2407,7 +2707,12 @@ PAGE_HTML = """<!DOCTYPE html>
             throw new Error("Metadata/project_settings.config not found. This .3mf may contain only raw 3D geometry without slicer settings.");
           }
           var projText = await unzipEntryText(projEntry);
-          var modelText = (modelEntry && modelEntry.uncompSize < 5 * 1024 * 1024) ? await unzipEntryText(modelEntry) : "";
+          var isLargeModel = !!(modelEntry && modelEntry.uncompSize >= 5 * 1024 * 1024);
+          var modelText = (modelEntry && !isLargeModel) ? await unzipEntryText(modelEntry) : "";
+          if (isLargeModel && typeof CompressionStream === "undefined") {
+            isLargeModel = false;
+            modelEntry = null;
+          }
           var extraReps = {};
           if (msEntry && msEntry.uncompSize < 10 * 1024 * 1024) {
             var msXml = await unzipEntryText(msEntry);
@@ -2416,7 +2721,7 @@ PAGE_HTML = """<!DOCTYPE html>
               if (patchedMs !== msXml) extraReps["Metadata/model_settings.config"] = patchedMs;
             }
           }
-          pendingFastState = { entries: entries, extraReps: extraReps };
+          pendingFastState = { entries: entries, extraReps: extraReps, largeModelEntry: isLargeModel ? modelEntry : null };
           B.postMessage({
             type: "convert_metadata",
             filename: file.name,
@@ -2488,7 +2793,11 @@ PAGE_HTML = """<!DOCTYPE html>
         var reps = Object.assign({}, st.extraReps || {});
         reps["Metadata/project_settings.config"] = msg.project_settings_text;
         reps["Metadata/slice_info.config"] = msg.slice_info_xml;
-        if (msg.model_xml) reps["3D/3dmodel.model"] = msg.model_xml;
+        if (msg.model_xml) {
+          reps["3D/3dmodel.model"] = msg.model_xml;
+        } else if (st.largeModelEntry && msg.plate_transform) {
+          reps["3D/3dmodel.model"] = await patchLargeModelEntry(st.largeModelEntry, msg.plate_transform);
+        }
         var outBlob = await buildRepackedZip(st.entries, reps);
         setBusy(false);
         renderSummaryAndDownload(msg.summary, msg.summary.output_filename, outBlob);
@@ -2598,12 +2907,22 @@ class MakerWorldKobraXPage(orca.pages.PagesPluginCapabilityBase):
                     out_proj = zr.read("Metadata/project_settings.config").decode("utf-8")
                     out_slice = zr.read("Metadata/slice_info.config").decode("utf-8")
                     out_model = zr.read("3D/3dmodel.model").decode("utf-8") if "3D/3dmodel.model" in zr.namelist() else ""
+                src_proj_obj = json.loads(proj_text)
+                dst_proj_obj = json.loads(out_proj)
+                plate_transform = {
+                    "src_bounds": list(_parse_printable_area_bounds(src_proj_obj.get("printable_area"))),
+                    "dst_bounds": list(_parse_printable_area_bounds(dst_proj_obj.get("printable_area"))),
+                    "orca_client_version": ORCA_CLIENT_VERSION,
+                    "orca_version": ORCA_VERSION,
+                    "gap_factor": PLATE_GAP_FACTOR,
+                }
                 self.post_message({
                     "type": "convert_metadata_result",
                     "ok": True,
                     "project_settings_text": out_proj,
                     "slice_info_xml": out_slice,
                     "model_xml": out_model,
+                    "plate_transform": plate_transform,
                     "summary": summary,
                 })
             except Exception as exc:
